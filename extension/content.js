@@ -187,6 +187,27 @@
     });
   }
 
+  // 在 scrollTop=0 时测量 fixed/sticky 占用的页眉、页脚高度（CSS 像素），用于长图只保留一次
+  function getFixedHeights() {
+    const vh = window.innerHeight;
+    let headerHeight = 0;
+    let footerHeight = 0;
+    const nodes = document.body.getElementsByTagName('*');
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      const pos = getComputedStyle(el).position;
+      if (pos !== 'fixed' && pos !== 'sticky') continue;
+      const r = el.getBoundingClientRect();
+      const centerY = r.top + r.height / 2;
+      if (centerY < vh / 2) {
+        headerHeight = Math.max(headerHeight, Math.ceil(r.bottom));
+      } else {
+        footerHeight = Math.max(footerHeight, Math.ceil(vh - r.top));
+      }
+    }
+    return { headerHeight, footerHeight };
+  }
+
   function runFullPageScreenshot() {
     const totalHeight = Math.max(
       document.body.scrollHeight,
@@ -197,7 +218,6 @@
     const viewportHeight = window.innerHeight;
     const scrollStep = viewportHeight;
     let captured = [];
-    let scrolled = 0;
 
     function captureOne() {
       return new Promise((resolve, reject) => {
@@ -212,12 +232,12 @@
       });
     }
 
-    function scrollAndCapture() {
+    function scrollAndCapture(scrolled) {
       return captureOne().then(() => {
         scrolled += scrollStep;
         if (scrolled < totalHeight) {
           window.scrollTo(0, scrolled);
-          return new Promise((r) => setTimeout(r, 150)).then(scrollAndCapture);
+          return new Promise((r) => setTimeout(r, 150)).then(() => scrollAndCapture(scrolled));
         }
         return Promise.resolve();
       });
@@ -225,10 +245,13 @@
 
     window.scrollTo(0, 0);
     return new Promise((r) => setTimeout(r, 200))
-      .then(scrollAndCapture)
       .then(() => {
+        const fixed = getFixedHeights();
+        return scrollAndCapture(0).then(() => fixed);
+      })
+      .then((fixed) => {
         window.scrollTo(0, 0);
-        return stitchImages(captured, viewportHeight, totalHeight);
+        return stitchImages(captured, viewportHeight, totalHeight, fixed);
       })
       .then((blob) => {
         const name = `screenshot-full-${Date.now()}.png`;
@@ -237,7 +260,8 @@
       });
   }
 
-  function stitchImages(dataUrls, viewportHeight, totalHeight) {
+  function stitchImages(dataUrls, viewportHeight, totalHeight, fixedHeights) {
+    const { headerHeight = 0, footerHeight = 0 } = fixedHeights || {};
     return new Promise((resolve, reject) => {
       const imgs = [];
       let loaded = 0;
@@ -250,19 +274,52 @@
             const w = imgs[0].naturalWidth;
             const scale = w / window.innerWidth;
             const singleH = imgs[0].naturalHeight;
-            const fullH = Math.round(totalHeight * scale);
+            const headerPx = Math.round(headerHeight * scale);
+            const footerPx = Math.round(footerHeight * scale);
+            const n = imgs.length;
+
+            if (headerPx <= 0 && footerPx <= 0) {
+              const fullH = Math.round(totalHeight * scale);
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = fullH;
+              const ctx = canvas.getContext('2d');
+              let dy = 0;
+              imgs.forEach((image, idx) => {
+                const isLast = idx === n - 1;
+                const remain = fullH - dy;
+                const sliceH = isLast ? Math.min(remain, singleH) : singleH;
+                ctx.drawImage(image, 0, 0, w, sliceH, 0, dy, w, sliceH);
+                dy += sliceH;
+              });
+              canvas.toBlob((blob) => resolve(blob), 'image/png');
+              return;
+            }
+
+            const contentBandH = Math.max(0, singleH - headerPx - footerPx);
+            const canvasH = n === 1
+              ? singleH
+              : singleH + (n - 2) * contentBandH + (singleH - headerPx);
             const canvas = document.createElement('canvas');
             canvas.width = w;
-            canvas.height = fullH;
+            canvas.height = canvasH;
             const ctx = canvas.getContext('2d');
             let dy = 0;
-            imgs.forEach((image, idx) => {
-              const isLast = idx === imgs.length - 1;
-              const remain = fullH - dy;
-              const sliceH = isLast ? Math.min(remain, singleH) : singleH;
-              ctx.drawImage(image, 0, 0, w, sliceH, 0, dy, w, sliceH);
-              dy += sliceH;
-            });
+
+            ctx.drawImage(imgs[0], 0, 0, w, singleH, 0, 0, w, singleH);
+            dy = singleH;
+
+            for (let i = 1; i < n - 1; i++) {
+              ctx.drawImage(imgs[i], 0, headerPx, w, contentBandH, 0, dy, w, contentBandH);
+              dy += contentBandH;
+            }
+
+            if (n > 1) {
+              ctx.drawImage(imgs[n - 1], 0, headerPx, w, contentBandH, 0, dy, w, contentBandH);
+              dy += contentBandH;
+              ctx.drawImage(imgs[n - 1], 0, singleH - footerPx, w, footerPx, 0, dy, w, footerPx);
+            }
+
             canvas.toBlob((blob) => resolve(blob), 'image/png');
           }
         };
